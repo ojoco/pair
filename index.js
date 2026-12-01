@@ -44,12 +44,22 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: '10kb' }))
 app.use(express.static(path.join(__dirname, 'public')))
 
-// Resolve the live WhatsApp Web revision, but never make pairing
-// depend on this endpoint being available. WhatsApp can rate-limit sw.js
-// (HTTP 429); keep the last good revision for this process and otherwise
-// let Baileys use its bundled default version.
+// Resolve a WhatsApp Web version from two independent sources.
+// WhatsApp may rate-limit sw.js (HTTP 429), so use the WPPConnect
+// version registry as a secondary source instead of Baileys' stale
+// bundled default (which can be rejected with status 405).
 let cachedWhatsAppWebVersion = null
+
+function parseWhatsAppVersion(value) {
+  const match = typeof value === 'string' ? value.match(/^2\.3000\.(\d+)(?:-[a-z0-9.]+)?$/i) : null
+  if (!match) return null
+  const revision = Number(match[1])
+  return Number.isSafeInteger(revision) && revision > 0 ? [2, 3000, revision] : null
+}
+
 async function fetchCurrentWhatsAppWebVersion() {
+  let primaryError = null
+
   try {
     const response = await fetch('https://web.whatsapp.com/sw.js', {
       headers: {
@@ -63,19 +73,38 @@ async function fetchCurrentWhatsAppWebVersion() {
     const markerIndex = body.indexOf('client_revision')
     const colonIndex = markerIndex >= 0 ? body.indexOf(':', markerIndex) : -1
     const revisionMatch = colonIndex >= 0 ? body.slice(colonIndex + 1).match(/[0-9]+/) : null
-    if (!revisionMatch?.[0]) throw new Error('Could not read client_revision from WhatsApp sw.js')
-    const revision = Number(revisionMatch[0])
-    if (!Number.isSafeInteger(revision) || revision <= 0) throw new Error('Invalid WhatsApp Web revision')
+    const revision = revisionMatch?.[0] ? Number(revisionMatch[0]) : NaN
+    if (!Number.isSafeInteger(revision) || revision <= 0) throw new Error('Could not parse a valid client_revision from WhatsApp sw.js')
     cachedWhatsAppWebVersion = [2, 3000, revision]
+    console.log(`Resolved WhatsApp Web version from sw.js: ${cachedWhatsAppWebVersion.join('.')}`)
     return cachedWhatsAppWebVersion
   } catch (error) {
-    if (cachedWhatsAppWebVersion) {
-      console.warn(`WhatsApp Web version lookup failed (${error.message}); reusing cached version ${cachedWhatsAppWebVersion.join('.')}`)
-      return cachedWhatsAppWebVersion
-    }
-    console.warn(`WhatsApp Web version lookup failed (${error.message}); using Baileys bundled default version`)
-    return null
+    primaryError = error
+    console.warn(`Primary WhatsApp version lookup failed: ${error.message}`)
   }
+
+  try {
+    const response = await fetch('https://raw.githubusercontent.com/wppconnect-team/wa-version/main/versions.json', {
+      headers: { 'user-agent': 'VANGUARD-MD-Pairing-Site/1.0' },
+      signal: AbortSignal.timeout(8000),
+    })
+    if (!response.ok) throw new Error(`WPPConnect version registry returned HTTP ${response.status}`)
+    const registry = await response.json()
+    const registryVersion = parseWhatsAppVersion(registry?.currentVersion)
+    if (!registryVersion) throw new Error('WPPConnect registry did not contain a valid currentVersion')
+    cachedWhatsAppWebVersion = registryVersion
+    console.log(`Resolved WhatsApp Web version from WPPConnect registry: ${cachedWhatsAppWebVersion.join('.')}`)
+    return cachedWhatsAppWebVersion
+  } catch (fallbackError) {
+    console.warn(`Secondary WhatsApp version lookup failed: ${fallbackError.message}`)
+  }
+
+  if (cachedWhatsAppWebVersion) {
+    console.warn(`Both version sources failed; reusing last known version ${cachedWhatsAppWebVersion.join('.')}`)
+    return cachedWhatsAppWebVersion
+  }
+
+  throw new Error(`Unable to resolve a current WhatsApp Web version (primary: ${primaryError?.message || 'unknown'}; registry: unavailable)`)
 }
 
 const activeSessions = new Map()
@@ -230,7 +259,7 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
   let version
   try {
     version = await fetchCurrentWhatsAppWebVersion()
-    console.log(`[${sessionId}] Using ${version ? 'WhatsApp Web version ' + version.join('.') : 'Baileys bundled default version'}`)
+    console.log(`[${sessionId}] Using WhatsApp Web version ${version.join('.')}`)
   } catch (error) {
     console.error(`[${sessionId}] Could not fetch live WhatsApp Web version: ${error.message}`)
     throw error
