@@ -230,7 +230,7 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
   let version
   try {
     version = await fetchCurrentWhatsAppWebVersion()
-    console.log(`[${sessionId}] Using live WhatsApp Web version ${version.join('.')}`)
+    console.log(`[${sessionId}] Using ${version ? 'WhatsApp Web version ' + version.join('.') : 'Baileys bundled default version'}`)
   } catch (error) {
     console.error(`[${sessionId}] Could not fetch live WhatsApp Web version: ${error.message}`)
     throw error
